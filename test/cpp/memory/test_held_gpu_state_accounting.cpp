@@ -19,6 +19,8 @@
 // reservation a thread has attached decides who is charged for an allocation and who is credited
 // for a free.
 
+#include "memory/held_gpu_memory.hpp"
+
 #include <rmm/cuda_stream.hpp>
 #include <rmm/device_buffer.hpp>
 
@@ -130,4 +132,71 @@ TEST_CASE("memory held under an override is not charged to the task that allocat
     kept.reset();
   }
   CHECK(allocator->get_total_allocated_bytes() == 0);
+}
+
+TEST_CASE("held_gpu_memory keeps held memory out of the tasks that allocate and free it",
+          "[memory][held_gpu_state]")
+{
+  using namespace cucascade::memory;
+  using sirius::memory::held_gpu_memory;
+  constexpr std::size_t mib = 1U << 20;
+
+  int device = -1;
+  REQUIRE(cudaGetDevice(&device) == cudaSuccess);
+  gpu_memory_space_config config;
+  config.device_id              = device;
+  config.memory_capacity        = 64 * mib;
+  config.per_stream_reservation = false;  // per thread, as Sirius runs
+  memory_space space{config};
+  auto* allocator = space.get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  rmm::cuda_stream stream;
+  ::cuda::stream_ref const stream_ref{stream};
+
+  std::optional<rmm::device_buffer> kept;
+  REQUIRE(allocator->attach_reservation_to_tracker(stream_ref, space.make_reservation(2 * mib)));
+
+  SECTION("a zero-byte lease is refused")
+  {
+    CHECK_FALSE(held_gpu_memory::try_charge(space, 0, stream_ref));
+  }
+
+  SECTION("a lease the space cannot reserve is refused, and the task is charged as before")
+  {
+    CHECK_FALSE(held_gpu_memory::try_charge(space, 128 * mib, stream_ref));
+    kept.emplace(mib, stream_ref, space.get_default_allocator());
+    CHECK(allocator->get_allocated_bytes(stream_ref) == mib);
+    allocator->reset_stream_reservation(stream_ref);
+    CHECK(allocator->get_total_allocated_bytes() == mib);
+    {
+      auto const release = held_gpu_memory::uncharged(space, stream_ref);
+      kept.reset();
+    }
+    CHECK(allocator->get_total_allocated_bytes() == 0);
+  }
+
+  SECTION("a granted lease takes the charge, also when the estimate is too small")
+  {
+    auto const lease_bytes = GENERATE(std::size_t{1U << 20}, std::size_t{1U << 19});
+    {
+      auto const hold = held_gpu_memory::try_charge(space, lease_bytes, stream_ref);
+      REQUIRE(hold);
+      kept.emplace(mib, stream_ref, space.get_default_allocator());
+    }
+    CHECK(allocator->get_allocated_bytes(stream_ref) == 0);
+    CHECK(allocator->get_peak_allocated_bytes(stream_ref) == 0);
+    CHECK(allocator->get_total_allocated_bytes() == 3 * mib);
+    allocator->reset_stream_reservation(stream_ref);
+    CHECK(allocator->get_total_allocated_bytes() == mib);
+
+    // A later task frees it without being credited for it.
+    REQUIRE(allocator->attach_reservation_to_tracker(stream_ref, space.make_reservation(4 * mib)));
+    {
+      auto const release = held_gpu_memory::uncharged(space, stream_ref);
+      kept.reset();
+    }
+    CHECK(allocator->get_total_allocated_bytes() == 4 * mib);
+    allocator->reset_stream_reservation(stream_ref);
+    CHECK(allocator->get_total_allocated_bytes() == 0);
+  }
 }
