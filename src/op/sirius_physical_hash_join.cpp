@@ -41,6 +41,7 @@
 #include "helper/type_conversions.hpp"
 #include "log/logging.hpp"
 #include "memory/held_gpu_memory.hpp"
+#include "memory/sirius_memory_reservation_manager.hpp"
 #include "memory/size_arithmetic.hpp"
 #include "op/dynamic_filter/dynamic_filter_publisher.hpp"
 #include "op/join/gather_map.hpp"
@@ -221,6 +222,19 @@ static std::size_t kept_table_bytes(cudf::size_type rows)
          bookkeeping;
 }
 
+// Whether the join can take the memory a slot keeps out of the tasks that allocate and free it:
+// a GPU space that charges a thread's allocations to the thread's reservation. Under the
+// non-default per-stream tracking a scope would follow one stream, which tasks can share, and a
+// free is keyed by the stream the memory was allocated on, so the join leaves that memory charged
+// to its tasks.
+static bool holds_kept_memory_apart(cucascade::memory::memory_space const* space)
+{
+  using manager = memory::sirius_memory_reservation_manager;
+  return space != nullptr && space->get_tier() == cucascade::memory::Tier::GPU &&
+         manager::gpu_allocation_tracking_scope(*space) ==
+           manager::allocation_tracking_scope::PER_THREAD;
+}
+
 // Charges what this thread allocates on @p stream to a lease of @p bytes from @p space until the
 // result is destroyed, for memory a slot keeps after the task that builds it has ended. That
 // memory then stays out of the task's reservation and peak (see memory/held_gpu_memory.hpp).
@@ -229,9 +243,7 @@ static std::size_t kept_table_bytes(cudf::size_type rows)
 [[nodiscard]] static std::optional<memory::held_gpu_memory::scope> charge_kept_memory(
   cucascade::memory::memory_space* space, std::size_t bytes, ::cuda::stream_ref stream)
 {
-  if (space == nullptr || space->get_tier() != cucascade::memory::Tier::GPU || bytes == 0) {
-    return std::nullopt;
-  }
+  if (!holds_kept_memory_apart(space) || bytes == 0) { return std::nullopt; }
   auto hold = memory::held_gpu_memory::try_charge(*space, bytes, stream);
   if (hold) {
     SIRIUS_LOG_DEBUG(
@@ -251,9 +263,7 @@ static std::size_t kept_table_bytes(cudf::size_type rows)
 [[nodiscard]] static std::optional<memory::held_gpu_memory::scope> uncharge_kept_memory(
   cucascade::memory::memory_space* space, ::cuda::stream_ref stream)
 {
-  if (space == nullptr || space->get_tier() != cucascade::memory::Tier::GPU) {
-    return std::nullopt;
-  }
+  if (!holds_kept_memory_apart(space)) { return std::nullopt; }
   return memory::held_gpu_memory::uncharged(*space, stream);
 }
 
@@ -2502,9 +2512,11 @@ std::unique_ptr<operator_data> sirius_physical_hash_join::execute(const operator
           // The slot keeps the table after this task ends: lease its memory, so it is not charged
           // to this task. Build into locals and publish them after the sync, so a throw (an OOM
           // retry) leaves no half-built table in the slot and frees them while the lease is
-          // charged.
-          auto const hold =
-            charge_kept_memory(build_space, kept_table_bytes(build_keys.num_rows()), stream);
+          // charged. A correlated MARK may also keep a filter over its NULL-key groups; the copy
+          // of those groups' keys is not sized here.
+          auto const kept_tables = mark_is_correlated() ? std::size_t{2} : std::size_t{1};
+          auto const hold        = charge_kept_memory(
+            build_space, kept_tables * kept_table_bytes(build_keys.num_rows()), stream);
           std::unique_ptr<cudf::filtered_join> filtered_table;
           std::unique_ptr<correlated_mark_build> correlated_mark;
           std::unique_ptr<cudf::distinct_hash_join> distinct_table;

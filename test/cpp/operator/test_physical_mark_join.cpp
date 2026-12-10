@@ -22,6 +22,7 @@
 #include <catch.hpp>
 #include <cucascade/data/data_repository.hpp>
 #include <cucascade/memory/memory_space.hpp>
+#include <cucascade/memory/reservation_aware_resource_adaptor.hpp>
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/operator/comparison_operators.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
@@ -1786,12 +1787,21 @@ TEST_CASE("sirius_physical_hash_join correlated MARK partitions on its correlati
 }
 
 // BUILD_PROBE keeps one build per partition and streams probe batches against it. The filter over
-// every group is built only by the first probe batch that holds a NULL IN key.
+// every group is built only by the first probe batch that holds a NULL IN key. Under per-thread
+// tracking, as the engine runs, the slot's tables and that filter are leased, so no task is left
+// charged for them.
 TEST_CASE("sirius_physical_hash_join correlated MARK streams probe batches in BUILD_PROBE",
-          "[physical_hash_join][mark][nulls][correlated][build_probe]")
+          "[physical_hash_join][mark][nulls][correlated][build_probe][held_gpu_state]")
 {
-  auto* space = get_shared_mem_space();
+  bool const per_thread_tracking = GENERATE(false, true);
+  CAPTURE(per_thread_tracking);
+  auto manager = sirius::test::operator_utils::initialize_memory_manager(
+    1, {.per_stream_tracking = !per_thread_tracking});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
   REQUIRE(space);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream                = cudf::get_default_stream();
   bool const build_has_null_in_key = GENERATE(false, true);
   CAPTURE(build_has_null_in_key);
 
@@ -1845,18 +1855,28 @@ TEST_CASE("sirius_physical_hash_join correlated MARK streams probe batches in BU
   build_pipeline->finished = true;
   probe_pipeline->finished = true;
 
-  // One build-and-probe task, then one probe-only task; keyed by each batch's first id.
+  // One build-and-probe task, then one probe-only task; keyed by each batch's first id. Each runs
+  // under a reservation attached to its thread, as a pipeline task does. Inputs stay alive past
+  // the checks, so freeing them is not credited to a task.
   std::map<int32_t, std::vector<std::optional<bool>>> marks;
+  std::vector<std::unique_ptr<operator_data>> inputs;
   for (auto hint = f.hash_join->get_next_task_hint();
        hint.has_value() && hint->hint == TaskCreationHint::READY;
        hint = f.hash_join->get_next_task_hint()) {
-    auto input = f.hash_join->get_next_task_input_data();
-    REQUIRE(input != nullptr);
-    auto output = f.hash_join->execute(*input, cudf::get_default_stream());
-    auto view   = sirius::get_cudf_table_view(
-      *dynamic_cast<const pipelineable_operator_data&>(*output).get_data_batches()[0]);
-    marks[copy_column_to_host<int32_t>(view.column(2)).front()] =
-      copy_marks_to_host(view.column(3));
+    inputs.push_back(f.hash_join->get_next_task_input_data());
+    REQUIRE(inputs.back() != nullptr);
+    REQUIRE(
+      allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(1 << 20)));
+    {
+      auto output = f.hash_join->execute(*inputs.back(), stream);
+      auto view   = sirius::get_cudf_table_view(
+        *dynamic_cast<const pipelineable_operator_data&>(*output).get_data_batches()[0]);
+      marks[copy_column_to_host<int32_t>(view.column(2)).front()] =
+        copy_marks_to_host(view.column(3));
+    }
+    // With its output gone, a task holds nothing: what the slot keeps was leased.
+    if (per_thread_tracking) { CHECK(allocator->get_allocated_bytes(stream) == 0); }
+    allocator->reset_stream_reservation(stream);
   }
   REQUIRE(f.hash_join->is_build_probe_mode());
   REQUIRE(marks.size() == 2);
