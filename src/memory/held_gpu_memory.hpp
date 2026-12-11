@@ -64,8 +64,10 @@ class held_gpu_memory {
   /**
    * @brief Charges allocations on @p stream to a lease of @p bytes until the scope ends
    *
-   * The lease is an estimate: allocations beyond it are still made and counted in the total. When
-   * the scope ends, the unused part of the lease is released and the memory still allocated stays
+   * The lease is an estimate: allocations beyond it are still made and counted in the total. They
+   * come out of the space's free capacity, which the running task's unused reservation counts
+   * against, so they can fail where the same allocation charged to the task would not. When the
+   * scope ends, the unused part of the lease is released and the memory still allocated stays
    * counted, owned by no reservation. An allocation that fails inside the scope is retried after
    * defragmenting, as one in a task is.
    *
