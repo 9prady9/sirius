@@ -159,6 +159,7 @@ TEST_CASE("held_gpu_memory keeps held memory out of the tasks that allocate and 
   SECTION("a zero-byte lease is refused")
   {
     CHECK_FALSE(held_gpu_memory::try_charge(space, 0, stream_ref));
+    allocator->reset_stream_reservation(stream_ref);
   }
 
   SECTION("a lease the space cannot reserve is refused, and the task is charged as before")

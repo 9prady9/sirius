@@ -64,6 +64,9 @@ class held_gpu_memory {
   /**
    * @brief Charges allocations on @p stream to a lease of @p bytes until the scope ends
    *
+   * Only what @p space's allocator hands out is charged: pass that allocator to calls that would
+   * otherwise take the current device resource.
+   *
    * The lease is an estimate: allocations beyond it are still made and counted in the total. They
    * come out of the space's free capacity, which the running task's unused reservation counts
    * against, so they can fail where the same allocation charged to the task would not. When the

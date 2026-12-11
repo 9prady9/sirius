@@ -17,6 +17,7 @@
 #include "helper/type_conversions.hpp"
 #include "memory/sirius_memory_reservation_manager.hpp"
 #include "operator_test_utils.hpp"
+#include "utils/ambient_device_resource.hpp"
 #include "utils/test_physical_operator.hpp"
 
 #include <catch.hpp>
@@ -1990,6 +1991,65 @@ TEST_CASE("sirius_physical_hash_join correlated MARK leases what its BUILD_PROBE
     CHECK(marks == std::vector<std::optional<bool>>{true, false, false});
   }
   allocator->reset_stream_reservation(stream);
+}
+
+// What a correlated MARK's BUILD_PROBE slot keeps comes from the allocator of the build's space,
+// where its leases are, whatever device resource is current: the two filters the build task makes,
+// and the filter over every group that the first probe batch with a NULL IN key makes.
+TEST_CASE(
+  "sirius_physical_hash_join correlated MARK keeps its BUILD_PROBE state in the build's space",
+  "[physical_hash_join][mark][nulls][correlated][build_probe][held_gpu_state]")
+{
+  constexpr std::size_t rows        = std::size_t{1} << 16;
+  constexpr std::size_t table_bytes = rows * sirius::config::BUILD_PROBE_HASH_TABLE_BYTES_PER_ROW;
+
+  auto manager =
+    sirius::test::operator_utils::initialize_memory_manager(1, {.per_stream_tracking = false});
+  auto* space = manager->get_memory_space(Tier::GPU, 0);
+  REQUIRE(space);
+  auto* allocator = space->get_memory_resource_as<reservation_aware_resource_adaptor>();
+  REQUIRE(allocator != nullptr);
+  auto const stream = cudf::get_default_stream();
+  sirius::test::ambient_device_resource ambient;
+
+  correlated_mark_build_probe h;
+  // One group per build row; every other row holds a NULL IN key.
+  nullable_ints groups(rows);
+  nullable_ints in_keys(rows);
+  for (std::size_t i = 0; i < rows; ++i) {
+    groups[i] = static_cast<int32_t>(i);
+    if (i % 2 == 0) { in_keys[i] = static_cast<int32_t>(i); }
+  }
+  h.build_repo->add_data_batch(make_nullable_int32_batch(*space, {groups, in_keys}), 0);
+  // The second probe batch holds a NULL IN key.
+  h.probe_repo->add_data_batch(
+    make_nullable_int32_batch(*space, {{1, 2, -1}, {1, 2, 1}, {0, 1, 2}}), 0);
+  h.probe_repo->add_data_batch(
+    make_nullable_int32_batch(*space, {{2, -1}, {std::nullopt, std::nullopt}, {100, 101}}), 0);
+  h.build_pipeline->finished = true;
+  h.probe_pipeline->finished = true;
+  ambient.install();
+
+  // One build-and-probe task, then one probe-only task, each under a reservation attached to its
+  // thread as a pipeline task's is. Inputs stay alive past the checks.
+  auto const before = allocator->get_total_allocated_bytes();
+  std::vector<std::unique_ptr<operator_data>> inputs;
+  for (auto hint = h.f.hash_join->get_next_task_hint();
+       hint.has_value() && hint->hint == TaskCreationHint::READY;
+       hint = h.f.hash_join->get_next_task_hint()) {
+    inputs.push_back(h.f.hash_join->get_next_task_input_data());
+    REQUIRE(inputs.back() != nullptr);
+    REQUIRE(
+      allocator->attach_reservation_to_tracker(stream, space->make_reservation_or_null(16 << 20)));
+    REQUIRE(h.f.hash_join->execute(*inputs.back(), stream) != nullptr);
+    allocator->reset_stream_reservation(stream);
+  }
+  REQUIRE(inputs.size() == 2);
+
+  // The filter over the build's rows and the one over every group are counted in the space, and
+  // nothing the slot keeps is with the current resource but cuDF's column descriptors.
+  CHECK(allocator->get_total_allocated_bytes() - before >= 2 * table_bytes);
+  CHECK(ambient.allocated_bytes() < 1024);
 }
 
 TEST_CASE("sirius_physical_nested_loop_join SEMI and ANTI honor the left projection map",

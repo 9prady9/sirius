@@ -210,8 +210,9 @@ struct correlated_mark_build {
   /// groups_mutex.
   std::unique_ptr<cudf::filtered_join> groups;
   std::mutex groups_mutex;
-  /// The GPU space to lease `groups` from when a slot keeps this build across tasks (see
-  /// memory/held_gpu_memory.hpp); null for a STANDARD task's build, which its task owns.
+  /// The GPU space that allocates the filters, and that `groups` is leased from, when a slot keeps
+  /// this build across tasks (see memory/held_gpu_memory.hpp); null for a STANDARD task's build,
+  /// which its task owns.
   cucascade::memory::memory_space* kept_space = nullptr;
 };
 
